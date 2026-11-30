@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { createEventProcessor, createSerialQueue, safeErrorCode } from './worker-runtime.mjs';
 import { connect } from "mqtt";
 import { handleCardEvent, handleMessageEvent, retryPendingMapCards, sendChargingEvent, sendCompletedTrip, sendScheduledReport } from "./bot.mjs";
+import { applyAddressLabels } from "./amap-addr.mjs";
+import { refreshTripForCard } from "./trip-refresh.mjs";
 import { ChargingTracker, parseTeslaMateTopic } from "./charging.mjs";
 import { createChargingDatabaseMonitor, deliverPendingChargingEvents } from "./charging-monitor.mjs";
 import { consumeLines } from "./lib/lines.mjs";
@@ -149,21 +151,48 @@ async function observeTripChargingEvents(events, observedAt) {
   ));
 }
 
+// The monitor merges drive segments with this tolerance. The re-query before
+// a trip card must group the same way, or a trip with a stop of up to 30
+// minutes comes back as several trips and is never refreshed.
+const tripGroupOptions = Object.freeze({
+  pauseMs: tripBoundaryDefaults.inactivityTimeoutMs,
+  endpointMeters: 100
+});
+const getTripGroup = (segmentIds, { signal } = {}) => getDriveGroup(segmentIds, tripGroupOptions, { signal });
+
 async function startTripMonitor() {
   const state = await getRuntimeState();
   tripTracker = new TripSessionTracker(state.trip_monitor);
   const runTripDatabaseCheck = createTripDatabaseMonitor({
     tracker: tripTracker,
     getSnapshot: getDriveMonitorSnapshot,
-    getTrip: (segmentIds) => getDriveGroup(segmentIds, {
-      pauseMs: tripBoundaryDefaults.inactivityTimeoutMs,
-      endpointMeters: 100
-    }),
+    getTrip: getTripGroup,
     getRuntimeState,
     saveState: saveTripMonitorState,
     sendTrip: async (chatId, event, key) => {
-      await sendCompletedTrip(chatId, event, key);
-      log(`trip notification sent segments=${event.trip.segment_ids.length}`);
+      const segmentIds = event.trip?.segment_ids ?? event.segment_ids;
+      let trip = event.trip;
+      try {
+        // Micro-trips (e.g. re-parking after fetching something) stay in
+        // TeslaMate but do not deserve a chat notification.
+        if ((trip?.distance_km ?? Infinity) < config.tripMinKm) {
+          log(`trip skipped: ${trip?.distance_km}km below tripMinKm=${config.tripMinKm}`);
+          return;
+        }
+        // Drive close and address/position writes race each other, so re-query
+        // and resolve missing road labels via AMap (read-only, stored in this
+        // tool's own cache) — under a hard budget, so that neither a slow
+        // query nor a slow lookup can hold the card back.
+        trip = await refreshTripForCard({ segmentIds, trip }, {
+          getTrip: getTripGroup,
+          resolveLabels: applyAddressLabels,
+          log
+        });
+      } catch (error) {
+        log(`trip refresh failed (trip card continues) code=${safeErrorCode(error)}`);
+      }
+      await sendCompletedTrip(chatId, trip ? { ...event, trip } : event, key);
+      log(`trip notification sent segments=${segmentIds.length}`);
     }
   });
   checkTripDatabase = async () => {
@@ -251,7 +280,7 @@ async function startChargingMonitor() {
 }
 
 async function boot() {
-  log(`worker starting profile=${config.larkProfile} ocr=apple-vision k3Fallback=${config.kimiFallbackEnabled ? config.kimiModel : "off"}`);
+  log(`worker starting profile=${config.larkProfile} ocr=${config.ocrBackend} k3Fallback=${config.kimiFallbackEnabled ? config.kimiModel : "off"}`);
   await refreshReferenceFuelPrices()
     .then((reference) => log(`fuel reference ready date=${reference.display_date} current=${reference.is_current_day}`))
     .catch((error) => log(`fuel reference refresh failed: ${error.message}`));
